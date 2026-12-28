@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Equipment Monitor</title>
+<style>
+  :root { --bg:#eef1f0; --panel:#fff; --ink:#17211f; --muted:#5a6966; --line:#d3dbd9; --trace:#0b6e63; --alarm:#b3261e; --alarm-bg:#fbeae8; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111816; --panel:#1a2321; --ink:#e6edeb; --muted:#9aaba7; --line:#2e3a37; --trace:#5cc9b9; --alarm:#ff9a90; --alarm-bg:#3a1f1c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui, sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:28px 20px 48px; }
+  header { display:flex; justify-content:space-between; align-items:baseline; gap:16px; flex-wrap:wrap; margin-bottom:20px; }
+  h1 { font-size:1.5rem; margin:0; }
+  h2 { font-size:1.1rem; margin:0; }
+  .muted { color:var(--muted); font-size:.9rem; }
+  .machine { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:18px 20px; margin-bottom:14px; }
+  .machine.alarm { border-color:var(--alarm); }
+  .top { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+  .state { font-weight:600; color:var(--trace); }
+  .alarm .state { color:var(--alarm); }
+  .metrics { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:24px; margin-top:14px; }
+  .value { font-size:1.7rem; font-weight:600; font-variant-numeric:tabular-nums; }
+  svg { display:block; width:100%; height:72px; margin:6px 0; }
+  polyline { fill:none; stroke:var(--trace); stroke-width:2; vector-effect:non-scaling-stroke; }
+  .notice { background:var(--alarm-bg); color:var(--alarm); padding:8px 12px; border-radius:4px; margin-top:12px; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Equipment Monitor</h1><span class="muted" id="status" role="status">Loading</span></header>
+  <div id="machines"></div>
+</main>
+<script>
+// Text goes through textContent, never innerHTML, so equipment names cannot inject markup.
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+const get = async (path) => {
+  const response = await fetch(path);
+  if (!response.ok) throw new Error(`${path} returned ${response.status}`);
+  return response.json();
+};
+const label = (metric) => metric.replaceAll("_", " ");
+
+function chart(values) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 100 40");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("aria-hidden", "true");
+  const low = Math.min(...values), range = Math.max(...values) - low || 1;
+  const line = document.createElementNS(ns, "polyline");
+  line.setAttribute("points", values.map((v, i) =>
+    `${(i / Math.max(values.length - 1, 1)) * 100},${38 - ((v - low) / range) * 36}`).join(" "));
+  svg.append(line);
+  return svg;
+}
+
+async function card(machine, alerts) {
+  const box = el("section", alerts.length ? "machine alarm" : "machine");
+  const top = el("div", "top"), title = el("div");
+  title.append(el("h2", "", machine.name), el("div", "muted", machine.location));
+  top.append(title, el("div", "state", alerts.length ? "Needs attention" : "Normal"));
+  box.append(top);
+  alerts.forEach((alert) => box.append(el("div", "notice", label(alert.message))));
+
+  const metrics = el("div", "metrics");
+  const summary = await get(`/api/equipment/${machine.id}/summary`);
+  const series = await Promise.all(summary.map((s) =>
+    get(`/api/equipment/${machine.id}/readings?limit=100&metric=${encodeURIComponent(s.metric)}`)));
+  summary.forEach((s, i) => {
+    const values = series[i].map((r) => r.value), block = el("div");
+    block.append(
+      el("div", "muted", label(s.metric)),
+      el("div", "value", values.at(-1).toFixed(1)),
+      chart(values),
+      el("div", "muted", `24h: low ${s.minimum.toFixed(1)}, average ${s.average.toFixed(1)}, high ${s.maximum.toFixed(1)}`));
+    metrics.append(block);
+  });
+  if (!summary.length) metrics.append(el("div", "muted", "No readings in the last 24 hours"));
+  box.append(metrics);
+  return box;
+}
+
+async function refresh() {
+  const status = document.getElementById("status");
+  try {
+    const [machines, alerts] = await Promise.all([get("/api/equipment"), get("/api/alerts?limit=500")]);
+    const items = machines.map((m) => ({ m, alerts: alerts.filter((a) => a.equipment_id === m.id) }));
+    items.sort((a, b) => (b.alerts.length > 0) - (a.alerts.length > 0)); // problems first
+    const cards = await Promise.all(items.map((item) => card(item.m, item.alerts)));
+    if (!cards.length) cards.push(el("p", "", "No equipment yet. Run simulator.py to add some."));
+    document.getElementById("machines").replaceChildren(...cards);
+    status.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    status.textContent = "Cannot reach the server. Retrying.";
+  }
+  setTimeout(refresh, 3000);
+}
+refresh();
+</script>
+</body>
+</html>
